@@ -290,11 +290,16 @@ priv fn render_nodes_idx(
                     out.push_u64(n.id.to_u64())
                     out.push_byte('"')
                 }
+                let text_value: u64 = DIFF_NONE
                 let nu = n.id.to_u64()
                 let alo = idx.attr_off[nu].to_u64()
                 let ahi = idx.attr_off[nu + 1u64].to_u64()
                 for ak in alo..ahi {
                     let a = attrs[idx.attrs[ak].to_u64()]
+                    if is_textarea_value(n, a) {
+                        text_value = idx.attrs[ak].to_u64()
+                        continue
+                    }
                     if a.is_bool {
                         if !a.is_prop || a.val == "1" {
                             out.push_byte(' ')
@@ -309,7 +314,9 @@ priv fn render_nodes_idx(
                     }
                 }
                 out.push_byte('>')
-                if !is_void_tag(n.value) {
+                if text_value != DIFF_NONE {
+                    render_textarea_value(attrs[text_value].val, mut out)
+                } else if !is_void_tag(n.value) {
                     let child_svg = in_svg || (n.kind is .Svg)
                     let child_mode = if n.ignore_children { HtmlMode.Static } else { mode }
                     render_nodes_idx(nodes, attrs, idx, n.id, n.value, child_svg, child_mode, mut out)
@@ -376,11 +383,16 @@ priv fn render_children_idx<Msg>(
                     out.push_u64(n.id.to_u64())
                     out.push_byte('"')
                 }
+                let text_value: u64 = DIFF_NONE
                 let nu = n.id.to_u64()
                 let alo = idx.attr_off[nu].to_u64()
                 let ahi = idx.attr_off[nu + 1u64].to_u64()
                 for ak in alo..ahi {
                     let a = v.attrs[idx.attrs[ak].to_u64()]
+                    if is_textarea_value(n, a) {
+                        text_value = idx.attrs[ak].to_u64()
+                        continue
+                    }
                     if a.is_bool {
                         if !a.is_prop || a.val == "1" {
                             out.push_byte(' ')
@@ -395,7 +407,9 @@ priv fn render_children_idx<Msg>(
                     }
                 }
                 out.push_byte('>')
-                if !is_void_tag(n.value) {
+                if text_value != DIFF_NONE {
+                    render_textarea_value(v.attrs[text_value].val, mut out)
+                } else if !is_void_tag(n.value) {
                     let child_svg = in_svg || (n.kind is .Svg)
                     let child_mode = if n.ignore_children { HtmlMode.Static } else { mode }
                     render_children_idx(v, idx, n.id, n.value, child_svg, child_mode, mut out)
@@ -406,4 +420,14 @@ priv fn render_children_idx<Msg>(
             }
         }
     }
+}
+
+priv fn is_textarea_value(n: Node, a: Attr) -> bool {
+    a.is_prop && a.name == "value" && n.value == "textarea"
+}
+
+priv fn render_textarea_value(val: str, mut out: std.bytes.Bytes) {
+    out.push_byte('\n')
+    push_escaped(mut out, val)
+    out.push_str("</textarea>")
 }

@@ -690,6 +690,14 @@ test "select prop_str value is emitted after appending option children in mount_
     assert prop_pos > last_append
 }
 
+test "textarea value_prop renders as escaped text in plain and memo views" {
+    let rec = web.Reconciler.new<Msg>()
+    let v = rec.begin_view()
+    v.textarea { v => v.value_prop("\na</textarea>") }
+    v.memo(1u64, 1u64) { v => v.textarea { v => v.value_prop("b") } }
+    assert v.render_html(.Static) == "<textarea>\n\na&lt;/textarea&gt;</textarea><textarea>\nb</textarea>"
+}
+
 test "cell_inline renders all states without setting has_holes or emitting data-bw-hole" {
     let vp = web.View.new<Msg>()
     let cp: web.Cell<str, str> = .Pending
