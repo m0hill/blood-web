@@ -83,6 +83,8 @@ const EVENTS = {
   13: "pointerenter", 14: "pointerleave", 15: "lostpointercapture", 16: "wheel",
   17: "scroll", 18: "copy", 19: "select",
 };
+const EVENT_INPUT = 2;
+const LATEST_ONLY = new Set([2, 10, 17]);
 const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17]);
 const RAW_TEXT_TAG = /^(textarea|title|option|style|script)$/i;
 
@@ -137,7 +139,7 @@ function eventPayload(kind, ev, el) {
   return "";
 }
 
-export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNotify) {
+export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNotify, holdProp) {
   const nodes = new Map([[0, root]]);
   const attached = new Map(); // kind -> root listener
   const templates = new Map(); // tplId -> { proto, hasHook, hasIsland }
@@ -455,7 +457,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
         }
         case 11: { // SET_PROP_BOOL
           const n = nodes.get(u()), k = str(u(), u()), v = bytes[p++] !== 0;
-          if (n) { if (n[k] !== v) n[k] = v; markDirty(n); }
+          if (n) { if (!holdProp?.(n, k, v) && n[k] !== v) n[k] = v; markDirty(n); }
           break;
         }
         case 12: { // CLEAR_ROOT
@@ -481,7 +483,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           const n = nodes.get(u()), k = str(u(), u());
           let v = str(u(), u());
           if (n) {
-            if (n[k] !== v) {
+            if (!holdProp?.(n, k, v) && n[k] !== v) {
               if (decodedAll !== null && v.length >= 13 && strLen > 1024 && !(k === "value" && /^(INPUT|TEXTAREA|SELECT|OPTION)$/i.test(n.tagName || ""))) {
                 v = td.decode(te.encode(v));
               }
@@ -1370,32 +1372,92 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 }
 
 // Live server-driven mode: receives base64-encoded BWOP frames over SSE, POSTs events back.
-export function connectLive(streamUrl, eventUrl, root, { doc } = {}) {
-  const host = createHost(root, (_slot, kind, value, _ev, el) => {
-    // Wait out a patch in progress, then look the slot up: the patch may have rebound or removed `el`.
-    queueMicrotask(() => {
-      const slot = host.slotOf(el, kind);
-      if (slot === undefined) return;
-      fetch(eventUrl, {
+export function connectLive(streamUrl, eventUrl, root, { doc, timeout = 15000 } = {}) {
+  let seq = 0;
+  let queue = [];
+  let sending = false;
+  const edits = new Map();
+
+  const host = createHost(root, (_slot, kind, value, ev, el) => {
+    const event = { el, kind, value, target: ev.target };
+    const last = queue.at(-1);
+    if (LATEST_ONLY.has(kind) && last?.kind === kind && last.target === event.target) queue.pop();
+    queue.push(event);
+    if (kind === EVENT_INPUT) {
+      const props = edits.get(event.target)?.props ?? new Map();
+      edits.set(event.target, { event, answer: Infinity, props });
+    }
+    send();
+  }, doc, undefined, undefined, (node, name, value) => {
+    const edit = edits.get(node);
+    edit?.props.set(name, value);
+    return edit !== undefined;
+  });
+
+  async function post(url, body) {
+    try {
+      const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ slot, kind, value }),
-      }).catch(() => {});
-    });
-  }, doc);
+        body,
+        signal: AbortSignal.timeout(timeout),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      root.removeAttribute("data-bw-live");
+      return text;
+    } catch {
+      root.setAttribute("data-bw-live", "failed");
+      return null;
+    }
+  }
+
+  async function send() {
+    if (sending) return;
+    sending = true;
+    // Wait out a patch in progress, then look the slot up: the patch may have rebound or removed `el`.
+    await null;
+    while (queue.length > 0) {
+      const batch = queue;
+      queue = [];
+      const events = batch
+        .map(({ el, kind, value }) => ({ slot: host.slotOf(el, kind), kind, value }))
+        .filter((e) => e.slot !== undefined);
+      const answer = events.length > 0 ? await post(eventUrl, JSON.stringify(events)) : seq;
+      if (answer === null) {
+        queue = [...batch, ...queue].filter((e) => e.kind === EVENT_INPUT);
+        break;
+      }
+      for (const edit of edits.values()) {
+        if (batch.includes(edit.event)) edit.answer = Number(answer);
+      }
+      settleEdits();
+    }
+    sending = false;
+  }
+
+  function settleEdits() {
+    for (const [node, { answer, props }] of edits) {
+      if (answer > seq) continue;
+      edits.delete(node);
+      for (const [name, value] of props) if (node[name] !== value) node[name] = value;
+    }
+  }
+
   const es = new EventSource(streamUrl);
-  let seq = 0;
   es.addEventListener("bw-op", (e) => {
     const frame = decodeBase64(e.data);
     const id = Number(e.lastEventId) || 0;
     // Skip patches replayed after a reconnect. A full remount (CLEAR_ROOT first) or a new session (id 1) starts over.
     if (id > 1 && id <= seq && frame[16] !== 12) return;
+    if (id < seq) {
+      for (const edit of edits.values()) if (edit.answer !== Infinity) edit.answer = id;
+    }
     seq = id;
     host.apply(frame);
+    settleEdits();
   });
-  es.addEventListener("bw-resync", () => {
-    fetch(`${eventUrl}?resync=1`, { method: "POST" }).catch(() => {});
-  });
+  es.addEventListener("bw-resync", () => post(`${eventUrl}?resync=1`));
   return { host, close: () => es.close() };
 }
 
