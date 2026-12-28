@@ -8,7 +8,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
-import { mountWasm, createHost, decodeBase64, selectTab, guessPlatform } from "./blood-dom.js";
+import { mountWasm, createHost, connectLive, decodeBase64, selectTab, guessPlatform } from "./blood-dom.js";
 import { resolveSafePath, startServer } from "./serve.mjs";
 
 function assert(cond, msg) {
@@ -129,6 +129,8 @@ function bwopFrame(ops, arena = "") {
       for (let k = 0; k < 3; k++) opsBytes.push(...encodeVarint(ops[i++]));
     } else if (op === 9) {
       opsBytes.push(...encodeVarint(ops[i++]), ops[i++], ...encodeVarint(ops[i++]));
+    } else if (op === 15) {
+      for (let k = 0; k < 5; k++) opsBytes.push(...encodeVarint(ops[i++]));
     } else if (op === 13 || op === 3) {
       opsBytes.push(...encodeVarint(ops[i++]));
       if (op === 3) {
@@ -846,6 +848,73 @@ function makeFrame(ops, flags = 0) {
   const raw = decodeBase64("QldPUA==");
   assert(String.fromCharCode(...raw) === "BWOP", "decodeBase64");
   console.log("PASS Tier 1 helpers + base64 BWOP");
+}
+
+{
+  const { fetch: realFetch, EventSource: realEventSource } = globalThis;
+  const requests = [];
+  let onFrame;
+  globalThis.fetch = (_url, { body, signal }) => new Promise((resolve, reject) => {
+    requests.push({ events: JSON.parse(body), reply: (seq, ok = true) => resolve({ ok, text: async () => String(seq) }) });
+    signal.addEventListener("abort", () => reject(signal.reason));
+  });
+  globalThis.EventSource = class {
+    addEventListener(name, fn) { if (name === "bw-op") onFrame = fn; }
+    close() {}
+  };
+  const frame = (seq, ops, arena) => {
+    onFrame({ data: Buffer.from(bwopFrame(ops, arena)).toString("base64"), lastEventId: String(seq) });
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  const root = new FakeNode("div");
+  const input = new FakeNode("input"); input.setAttribute("data-b", "1");
+  const button = new FakeNode("button"); button.setAttribute("data-b", "2");
+  root.appendChild(input); root.appendChild(button);
+  const type = (text) => { input.value = text; root.dispatch("input", input); };
+  const click = () => root.dispatch("click", button);
+  const failed = () => root.getAttribute("data-bw-live") === "failed";
+
+  connectLive("/stream", "/events", root, { doc: makeDoc(), timeout: 200 });
+  frame(1, [13, 1, 13, 2, 9, 1, 2, 0, 9, 2, 1, 7]);
+  type("a");
+  await settle();
+  type("ab"); type("abc"); click();
+  assert(requests.length === 1 && requests[0].events[0].value === "a", "live sends one request at a time");
+  frame(2, [15, 1, 0, 5, 5, 1, 9, 2, 1, 8], "valuea");
+  requests[0].reply(2);
+  await settle();
+  assert(input.value === "abc", "live keeps text typed ahead of the server");
+  assert(JSON.stringify(requests[1].events) === JSON.stringify([
+    { slot: 0, kind: 2, value: "abc" },
+    { slot: 8, kind: 1, value: "0,0" },
+  ]), "live sends waiting events in order, with their current slots");
+  requests[1].reply(3);
+  await settle();
+  assert(input.value === "abc", "live waits for the frame the reply names");
+  frame(3, [15, 1, 0, 5, 5, 0], "value");
+  assert(input.value === "", "live applies the server's value once it has answered the last edit");
+  type("x"); click();
+  await settle();
+  requests[2].reply(3, false);
+  await settle();
+  assert(failed() && requests.length === 3, "live marks a refused request and does not retry by itself");
+  click();
+  await settle();
+  assert(requests[3].events.map((e) => e.kind).join() === "2,1" && requests[3].events[0].value === "x", "live resends text before the next event");
+  requests[3].reply(3);
+  await settle();
+  assert(!failed(), "live clears the mark once a request succeeds");
+  click();
+  await new Promise((r) => setTimeout(r, 300));
+  assert(failed(), "live marks an unanswered request");
+  click();
+  await settle();
+  assert(requests.length === 6, "live sends again after an unanswered request");
+
+  globalThis.fetch = realFetch;
+  globalThis.EventSource = realEventSource;
+  console.log("PASS live event order, typing ahead, failed requests");
 }
 
 // 5. Built landing site invariants
