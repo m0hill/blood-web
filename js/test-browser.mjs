@@ -100,6 +100,7 @@ const RUNTIME = `<script type="module" src="/blood-dom.js"></script>`;
 const html = (body, headers = {}) => new Response(body, { headers: { "content-type": "text/html; charset=utf-8", ...headers } });
 const b64 = (f) => Buffer.from(f).toString("base64");
 const liveLog = [];
+let flakyDownloads = 0;
 
 function streamed(chunks, headers) {
   const enc = new TextEncoder();
@@ -115,6 +116,11 @@ const routes = {
   "/blank": () => html(page("")),
   "/interact": () => html(page(
     `<div data-bw-island="counter" data-bw-src="/counter.wasm?delay=600" data-bw-on="interact" data-bw-state="7">${counterSsr(7)}</div>${RUNTIME}`)),
+  "/flaky": () => html(page(
+    `<div data-bw-island="counter" data-bw-src="/flaky.wasm" data-bw-on="load" data-bw-state="7">${counterSsr(7)}</div>${RUNTIME}`)),
+  "/flaky.wasm": () => ++flakyDownloads <= 2
+    ? new Response("busy", { status: 503 })
+    : new Response(Bun.file(COUNTER_WASM), { headers: { "content-type": "application/wasm" } }),
   "/slow-load": () => html(page(
     `<div data-bw-island="counter" data-bw-src="/counter.wasm?delay=600" data-bw-on="load" data-bw-state="7">${counterSsr(7)}<a id="nav" href="#changelog">changelog</a></div>${RUNTIME}`)),
   // Mirrors Document.render: the inline early-click queue, then a runtime that arrives late.
@@ -554,6 +560,19 @@ const tests = [
     eq(await p.evaluate(`[document.querySelector("[data-bw-hydrated]") === null, document.querySelector("span").textContent, location.hash]`), [true, "7", "#changelog"], "while loading");
     await p.until(`document.querySelector("[data-bw-hydrated]") !== null`, "hydration");
     eq(await p.evaluate(`document.querySelector("span").textContent`), "8", "replayed click after hydration");
+  }],
+
+  ["an island whose download failed tries again on each click, then replays the click that started it", "/flaky", async (p) => {
+    const state = () => p.evaluate(`[document.querySelector("[data-bw-hydrated]") !== null, document.querySelector("span").textContent]`);
+    await p.until(`window.__bw_ready === true`, "runtime");
+    await sleep(200);
+    eq([await state(), flakyDownloads], [[false, "7"], 1], "no retry without a click");
+    await p.click("#inc");
+    await sleep(200);
+    eq([await state(), flakyDownloads], [[false, "7"], 2], "one retry per click");
+    await p.click("#inc");
+    await p.until(`document.querySelector("[data-bw-hydrated]") !== null`, "hydration");
+    eq([await state(), flakyDownloads], [[true, "8"], 3], "started and replayed one click");
   }],
 
   ["OP_DEF_TEMPLATE and OP_CLONE_TEMPLATE clone subtrees, bind paths, and survive CLEAR_ROOT", "/blank", async (p) => {

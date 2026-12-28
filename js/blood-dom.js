@@ -683,6 +683,7 @@ async function loadModule(srcOrBytes) {
   if (!moduleCache.has(srcOrBytes)) {
     const p = (async () => {
       const res = await fetch(srcOrBytes);
+      if (!res.ok) throw new Error(`blood-dom: ${srcOrBytes} returned HTTP ${res.status}`);
       if (WebAssembly.compileStreaming) {
         try { return await WebAssembly.compileStreaming(res.clone()); } catch {}
       }
@@ -1544,7 +1545,14 @@ export function initIslands(doc = document, win = window) {
       island.app = app;
       el.setAttribute("data-bw-hydrated", "true");
       return app;
-    }).finally(() => replayClicks(el, island));
+    }).catch((err) => {
+      console.error("blood-dom: island did not start, its next click tries again", el, err);
+      island.booted = null;
+      return null;
+    }).finally(() => {
+      replayClicks(el, island);
+      if (!island.booted && !signal.aborted) holdClicks(el);
+    });
     return island.booted;
   };
 
